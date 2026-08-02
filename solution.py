@@ -16,7 +16,7 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from torchvision import transforms
-from transformers import AutoModel, AutoTokenizer, AutoProcessor
+from transformers import AutoModel, AutoTokenizer, AutoProcessor, get_cosine_schedule_with_warmup
 
 # Config
 class Config:
@@ -154,14 +154,14 @@ class LayeredIconModel(nn.Module):
         self.transformer_decoder = nn.TransformerDecoder(decoder_layer, num_layers=2)
 
         self.presence_mlp = nn.Sequential(
-            nn.Linear(hidden_dim, 256),
+            nn.Linear(hidden_dim * 2, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
         )
 
         self.depth_mlp = nn.Sequential(
-            nn.Linear(hidden_dim, 256),
+            nn.Linear(hidden_dim * 2, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
@@ -187,40 +187,22 @@ class LayeredIconModel(nn.Module):
         # This gives both cross-attention to the image AND self-attention among the 24 candidates.
         grounded_fused_feats = self.transformer_decoder(tgt=txt_queries, memory=spatial_img_feats)
 
-        flat_feats = grounded_fused_feats.view(B * 24, -1)
+        # Restore residual concatenation with original text queries
+        fused = torch.cat([grounded_fused_feats, txt_queries], dim=-1).view(B * 24, -1)
 
-        presence_logits = self.presence_mlp(flat_feats).view(B, 24)
-        depth_scores = self.depth_mlp(flat_feats).view(B, 24)
+        presence_logits = self.presence_mlp(fused).view(B, 24)
+        depth_scores = self.depth_mlp(fused).view(B, 24)
 
         return presence_logits, depth_scores
 
     def forward(self, pixel_values, input_ids, attention_mask=None):
         return self.extract_features(pixel_values, input_ids, attention_mask)
 
-def sigmoid_focal_loss(inputs, targets, alpha: float = 0.75, gamma: float = 2.0, reduction: str = "mean"):
-    """
-    Compute binary focal loss.
-    alpha: weighting factor for positive class
-    gamma: focusing parameter to down-weight easy examples
-    """
-    p = torch.sigmoid(inputs)
-    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
-    p_t = p * targets + (1 - p) * (1 - targets)
-    loss = ce_loss * ((1 - p_t) ** gamma)
-
-    if alpha >= 0:
-        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
-        loss = alpha_t * loss
-
-    if reduction == "mean":
-        return loss.mean()
-    elif reduction == "sum":
-        return loss.sum()
-    return loss
-
 def compute_loss(presence_logits, depth_scores, presence_targets, depth_orders):
-    # Use Focal Loss for presence to focus on heavily occluded (hard) icons
-    presence_loss = sigmoid_focal_loss(presence_logits, presence_targets, alpha=0.75, gamma=2.0)
+    pos_weight = torch.tensor([18.0 / 6.0], device=presence_logits.device)
+    presence_loss = F.binary_cross_entropy_with_logits(
+        presence_logits, presence_targets, pos_weight=pos_weight
+    )
 
     depth_loss = torch.tensor(0.0, device=presence_logits.device)
     pair_count = 0
@@ -300,7 +282,11 @@ def main():
         total_steps = (len(train_loader) // Config.ACCUM_STEPS) * Config.EPOCHS
         if total_steps == 0:
             total_steps = 1  # prevent ZeroDivisionError when dataset is very small
-        scheduler = CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-6)
+
+        warmup_steps = int(total_steps * 0.1)  # 10% warmup
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
+        )
 
         print(f"Training on {len(train_df)} samples...")
         for epoch in range(1, Config.EPOCHS + 1):
