@@ -1,0 +1,17 @@
+# Environment and cache
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+*.pth
+*.pt
+*.bin
+*.safetensors
+
+# Large archives (exceeding GitHub file limit)
+*.zip
+*.tar.gz
+
+# Outputs
+submission.csv
+best_model.pth
