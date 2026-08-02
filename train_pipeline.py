@@ -61,7 +61,7 @@ class Config:
     
     # Training Hyperparameters
     N_SPLITS = 5
-    EPOCHS = 10
+    EPOCHS = 1
     BATCH_SIZE = 8
     ACCUM_STEPS = 2
     NUM_WORKERS = 0  # 0 prevents Python 3.12 multiprocessing DataLoader teardown issues

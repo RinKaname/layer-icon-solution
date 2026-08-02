@@ -20,17 +20,17 @@ from transformers import AutoModel, AutoTokenizer, AutoProcessor
 
 # Config
 class Config:
-    MODEL_NAME = "google/siglip-base-patch16-256"
+    MODEL_NAME = "google/siglip-large-patch16-256"
     MAX_TEXT_LEN = 64
     IMAGE_SIZE = 256
 
     # Training Hyperparameters
-    EPOCHS = 10
-    BATCH_SIZE = 8
-    ACCUM_STEPS = 2
+    EPOCHS = 12
+    BATCH_SIZE = 4
+    ACCUM_STEPS = 4
     NUM_WORKERS = 0
-    LR_BACKBONE = 1e-5
-    LR_HEAD = 1e-4
+    LR_BACKBONE = 5e-6
+    LR_HEAD = 5e-5
     WEIGHT_DECAY = 1e-2
 
     # Loss Weights
@@ -150,18 +150,18 @@ class LayeredIconModel(nn.Module):
         else:
             self.text_proj = nn.Identity()
 
-        self.cross_attn = nn.MultiheadAttention(embed_dim=hidden_dim, num_heads=8, batch_first=True)
-        self.norm = nn.LayerNorm(hidden_dim)
+        decoder_layer = nn.TransformerDecoderLayer(d_model=hidden_dim, nhead=8, dim_feedforward=hidden_dim*4, dropout=0.1, activation="gelu", batch_first=True)
+        self.transformer_decoder = nn.TransformerDecoder(decoder_layer, num_layers=2)
 
         self.presence_mlp = nn.Sequential(
-            nn.Linear(hidden_dim * 2, 256),
+            nn.Linear(hidden_dim, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
         )
 
         self.depth_mlp = nn.Sequential(
-            nn.Linear(hidden_dim * 2, 256),
+            nn.Linear(hidden_dim, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
@@ -183,25 +183,44 @@ class LayeredIconModel(nn.Module):
 
         txt_queries = txt_feats.view(B, 24, -1)
 
-        attn_out, _ = self.cross_attn(query=txt_queries, key=spatial_img_feats, value=spatial_img_feats)
+        # Transformer decoder: queries are text features, memory is image features.
+        # This gives both cross-attention to the image AND self-attention among the 24 candidates.
+        grounded_fused_feats = self.transformer_decoder(tgt=txt_queries, memory=spatial_img_feats)
 
-        grounded_txt_feats = self.norm(txt_queries + attn_out)
+        flat_feats = grounded_fused_feats.view(B * 24, -1)
 
-        fused = torch.cat([grounded_txt_feats, txt_queries], dim=-1).view(B * 24, -1)
-
-        presence_logits = self.presence_mlp(fused).view(B, 24)
-        depth_scores = self.depth_mlp(fused).view(B, 24)
+        presence_logits = self.presence_mlp(flat_feats).view(B, 24)
+        depth_scores = self.depth_mlp(flat_feats).view(B, 24)
 
         return presence_logits, depth_scores
 
     def forward(self, pixel_values, input_ids, attention_mask=None):
         return self.extract_features(pixel_values, input_ids, attention_mask)
 
+def sigmoid_focal_loss(inputs, targets, alpha: float = 0.75, gamma: float = 2.0, reduction: str = "mean"):
+    """
+    Compute binary focal loss.
+    alpha: weighting factor for positive class
+    gamma: focusing parameter to down-weight easy examples
+    """
+    p = torch.sigmoid(inputs)
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    p_t = p * targets + (1 - p) * (1 - targets)
+    loss = ce_loss * ((1 - p_t) ** gamma)
+
+    if alpha >= 0:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+
+    if reduction == "mean":
+        return loss.mean()
+    elif reduction == "sum":
+        return loss.sum()
+    return loss
+
 def compute_loss(presence_logits, depth_scores, presence_targets, depth_orders):
-    pos_weight = torch.tensor([18.0 / 6.0], device=presence_logits.device)
-    presence_loss = F.binary_cross_entropy_with_logits(
-        presence_logits, presence_targets, pos_weight=pos_weight
-    )
+    # Use Focal Loss for presence to focus on heavily occluded (hard) icons
+    presence_loss = sigmoid_focal_loss(presence_logits, presence_targets, alpha=0.75, gamma=2.0)
 
     depth_loss = torch.tensor(0.0, device=presence_logits.device)
     pair_count = 0
