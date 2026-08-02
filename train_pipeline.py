@@ -34,6 +34,8 @@ from torch.utils.data import Dataset, DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from torchvision import transforms
+
 from transformers import AutoModel, AutoTokenizer, AutoProcessor
 
 from metric import evaluate_dataset, compute_row_score
@@ -103,6 +105,12 @@ class IconStackDataset(Dataset):
         self.img_base_dir = img_base_dir
         self.is_train = is_train
 
+        # Adding augmentations to handle rotation, recoloring, and visual noise
+        self.transform = transforms.Compose([
+            transforms.RandomRotation(degrees=15),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
+        ]) if is_train else None
+
     def __len__(self):
         return len(self.df)
 
@@ -111,6 +119,9 @@ class IconStackDataset(Dataset):
         img_path = os.path.join(self.img_base_dir, row["image_path"])
         image = Image.open(img_path).convert("RGB")
         
+        if self.transform:
+            image = self.transform(image)
+
         # Candidate cards parsing
         candidates = json.loads(row["candidate_cards"])
         aliases = [c["alias"] for c in candidates]
@@ -192,16 +203,25 @@ class LayeredIconModel(nn.Module):
             hidden_dim = self.backbone.config.hidden_size
             text_dim = hidden_dim
             
+        # Cross-Attention for spatial grounding
+        if hidden_dim != text_dim:
+            self.text_proj = nn.Linear(text_dim, hidden_dim)
+        else:
+            self.text_proj = nn.Identity()
+
+        self.cross_attn = nn.MultiheadAttention(embed_dim=hidden_dim, num_heads=8, batch_first=True)
+        self.norm = nn.LayerNorm(hidden_dim)
+
         # Projection heads
         self.presence_mlp = nn.Sequential(
-            nn.Linear(hidden_dim + text_dim, 256),
+            nn.Linear(hidden_dim * 2, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
         )
         
         self.depth_mlp = nn.Sequential(
-            nn.Linear(hidden_dim + text_dim, 256),
+            nn.Linear(hidden_dim * 2, 256),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(256, 1)
@@ -209,22 +229,33 @@ class LayeredIconModel(nn.Module):
 
     def extract_features(self, pixel_values, input_ids, attention_mask=None):
         B = pixel_values.shape[0]
-        # Vision features: (B, hidden_dim)
+
+        # Vision features: get spatial patches (B, N, hidden_dim)
         vision_outputs = self.backbone.vision_model(pixel_values=pixel_values)
-        img_feats = vision_outputs.pooler_output if hasattr(vision_outputs, "pooler_output") and vision_outputs.pooler_output is not None else vision_outputs.last_hidden_state[:, 0]
+        spatial_img_feats = vision_outputs.last_hidden_state
         
         # Text features: (B * 24, text_dim)
         text_kwargs = {"input_ids": input_ids}
         if attention_mask is not None:
             text_kwargs["attention_mask"] = attention_mask
         text_outputs = self.backbone.text_model(**text_kwargs)
+
+        # We still use the pooled text feature for each candidate prompt
         txt_feats = text_outputs.pooler_output if hasattr(text_outputs, "pooler_output") and text_outputs.pooler_output is not None else text_outputs.last_hidden_state[:, 0]
+        txt_feats = self.text_proj(txt_feats) # (B * 24, hidden_dim)
+
+        # Reshape to (B, 24, hidden_dim) to act as queries
+        txt_queries = txt_feats.view(B, 24, -1)
+
+        # Cross-attention: text queries visual patches
+        # spatial_img_feats: (B, N, hidden_dim)
+        attn_out, _ = self.cross_attn(query=txt_queries, key=spatial_img_feats, value=spatial_img_feats)
         
-        # Reshape & Expand image features to match B x 24
-        img_feats_expanded = img_feats.unsqueeze(1).expand(-1, 24, -1).reshape(B * 24, -1)
+        # Add & Norm
+        grounded_txt_feats = self.norm(txt_queries + attn_out) # (B, 24, hidden_dim)
         
-        # Cross-modal paired representation
-        fused = torch.cat([img_feats_expanded, txt_feats], dim=-1)
+        # Cross-modal paired representation (B*24, hidden_dim * 2)
+        fused = torch.cat([grounded_txt_feats, txt_queries], dim=-1).view(B * 24, -1)
         
         presence_logits = self.presence_mlp(fused).view(B, 24)
         depth_scores = self.depth_mlp(fused).view(B, 24)
